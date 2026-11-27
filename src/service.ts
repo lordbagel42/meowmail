@@ -362,7 +362,11 @@ export class MailService extends DurableObject<Env> {
 		id?: string,
 	): Promise<Record<string, unknown>> {
 		if (!config.slackToken) throw new Error("slack_not_configured");
-		const read = method === "conversations.info" || method === "users.info";
+		const read = [
+			"conversations.info",
+			"users.info",
+			"conversations.history",
+		].includes(method);
 		const url = new URL(`https://slack.com/api/${method}`);
 		if (read)
 			for (const [key, value] of Object.entries(payload))
@@ -496,8 +500,87 @@ export class MailService extends DurableObject<Env> {
 				.n > 500
 		)
 			return new Response("Queue full", { status: 503 });
-		await this.enqueue("event", event, payload.event_id);
+		await this.enqueue(
+			"event",
+			event,
+			`message:${event.ts ?? payload.event_id}`,
+		);
 		return new Response("OK");
+	}
+
+	// Slack Events delivery is unreliable for this org install, so poll the channel too.
+	// Events and polling share the message-ts job ID, so each request is processed once.
+	private async poll(config: Config) {
+		if (!config.slackToken || !config.channel || !config.enabled) return;
+		const since = this.setting("poll_since");
+		if (!since) {
+			this.setSetting("poll_since", String(Date.now() / 1000));
+			return;
+		}
+		const messages: SlackEvent[] = [];
+		let cursor = "";
+		for (let page = 0; page < 5; page++) {
+			const history = await this.slack(
+				"conversations.history",
+				{
+					channel: config.channel,
+					oldest: since,
+					limit: 200,
+					...(cursor ? { cursor } : {}),
+				},
+				config,
+			);
+			messages.push(...((history.messages as SlackEvent[]) ?? []));
+			cursor =
+				(history.response_metadata as { next_cursor?: string } | undefined)
+					?.next_cursor ?? "";
+			if (!cursor) break;
+		}
+		messages.sort((a, b) => Number(b.ts) - Number(a.ts));
+		let latest = since;
+		for (const message of messages.reverse()) {
+			if (!message.ts) continue;
+			if (Number(message.ts) > Number(latest)) latest = message.ts;
+			if (
+				message.subtype ||
+				(!isRequest(message.text) && !trialRequest(message.text))
+			)
+				continue;
+			const event = { ...message, type: "message", channel: config.channel };
+			const actor = event.user ?? (event.bot_id ? `bot:${event.bot_id}` : "");
+			if (
+				actor &&
+				actor !== config.botUser &&
+				automationAction(actor, !!event.bot_id || !!event.app_id) === "ban"
+			) {
+				await this.ban(
+					actor,
+					"Verified automated address request",
+					"automation",
+				);
+				continue;
+			}
+			await this.enqueue("event", event, `message:${message.ts}`);
+		}
+		this.setSetting("poll_since", latest);
+	}
+
+	// Without deletion events, confirm the request still exists before delivering mail.
+	private async requestExists(box: Mailbox, config: Config): Promise<boolean> {
+		const history = await this.slack(
+			"conversations.history",
+			{
+				channel: config.channel,
+				latest: box.thread_ts,
+				oldest: box.thread_ts,
+				inclusive: true,
+				limit: 1,
+			},
+			config,
+		);
+		return ((history.messages as SlackEvent[]) ?? []).some(
+			(message) => message.ts === box.thread_ts && !message.subtype,
+		);
 	}
 
 	private async event(event: SlackEvent, config: Config) {
@@ -1202,6 +1285,15 @@ export class MailService extends DurableObject<Env> {
 	async alarm(): Promise<void> {
 		await this.ctx.storage.setAlarm(Date.now() + 60_000);
 		const config = await this.config();
+		try {
+			await this.poll(config);
+		} catch {
+			this.audit(
+				"poll_retry",
+				null,
+				"Channel poll failed; will retry next alarm",
+			);
+		}
 		for (const job of this.rows<Job>(
 			"SELECT * FROM jobs WHERE done=0 AND next_at<=? ORDER BY created_at LIMIT 10",
 			Date.now(),
@@ -1249,6 +1341,30 @@ export class MailService extends DurableObject<Env> {
 						config.enabled &&
 						usableMailbox(box, this.banned(box.user_id))
 					) {
+						if (!(await this.requestExists(box, config))) {
+							this.ctx.storage.sql.exec(
+								"UPDATE requests SET deleted=1 WHERE thread_ts=?",
+								box.thread_ts,
+							);
+							this.ctx.storage.sql.exec(
+								"UPDATE mailboxes SET revoked=1 WHERE address=?",
+								box.address,
+							);
+							this.ctx.storage.sql.exec(
+								"UPDATE emails SET delivery_status='withheld' WHERE id=?",
+								email.id,
+							);
+							this.audit(
+								"request_deleted",
+								box.user_id,
+								`Request ${box.thread_ts} missing before delivery; address revoked`,
+							);
+							this.ctx.storage.sql.exec(
+								"UPDATE jobs SET done=1,payload='{}' WHERE id=?",
+								job.id,
+							);
+							continue;
+						}
 						await this.slack(
 							"chat.postMessage",
 							{
@@ -1413,12 +1529,7 @@ export class MailService extends DurableObject<Env> {
 		const pending = this.rows<{ n: number }>(
 			"SELECT count(*) n FROM jobs WHERE done=0",
 		)[0].n;
-		const active = this.rows<{ n: number }>(
-			"SELECT count(*) n FROM mailboxes WHERE route_id IS NOT NULL",
-		)[0].n;
-		await this.ctx.storage.setAlarm(
-			Date.now() + (pending ? 10_000 : active ? 60_000 : DAY),
-		);
+		await this.ctx.storage.setAlarm(Date.now() + (pending ? 10_000 : 60_000));
 	}
 
 	private async review(config: Config, id: string) {

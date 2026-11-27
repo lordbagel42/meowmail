@@ -35,6 +35,8 @@ test("mail service enforces consent, signed actors, revocation, and owner-only a
 	let channelTeam: string | undefined = "TTEST";
 	let heldConfig: { reached: () => void; wait: Promise<void> } | undefined;
 	let heldChannel: { reached: () => void; wait: Promise<void> } | undefined;
+	// Synthetic channel history; every signed event also lands here, as it would in Slack.
+	const history: Record<string, unknown>[] = [];
 	const accessToken = `e30.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "synthetic-account" } })).toString("base64url")}.signature`;
 	const researchQueries: string[] = [];
 	const { publicKey, privateKey } = await generateKeyPair("RS256");
@@ -174,6 +176,24 @@ test("mail service enforces consent, signed actors, revocation, and owner-only a
 						if (!url.searchParams.get("user"))
 							return Response.json({ ok: false, error: "missing_argument" });
 						return Response.json({ ok: true, user: { is_bot: false } });
+					}
+					if (url.pathname.endsWith("conversations.history")) {
+						assert.equal(request.method, "GET");
+						assert.equal(url.searchParams.get("channel"), "CTEST");
+						const oldest = Number(url.searchParams.get("oldest") ?? 0);
+						const latest = Number(url.searchParams.get("latest") ?? Infinity);
+						const inclusive = url.searchParams.get("inclusive") === "true";
+						return Response.json({
+							ok: true,
+							messages: history
+								.filter((m) => {
+									const ts = Number(m.ts);
+									return inclusive
+										? ts >= oldest && ts <= latest
+										: ts > oldest && ts < latest;
+								})
+								.sort((a, b) => Number(b.ts) - Number(a.ts)),
+						});
 					}
 					sent.push(data);
 					return Response.json({ ok: true, ts: `${Date.now() / 1000}` });
@@ -328,18 +348,23 @@ test("mail service enforces consent, signed actors, revocation, and owner-only a
 			await stub.drain();
 		};
 		const event = async (user: string, ts: string, extra: object = {}) => {
+			const message = {
+				type: "message",
+				channel: "CTEST",
+				user,
+				ts,
+				text: "gib email",
+				...extra,
+			} as Record<string, unknown>;
+			if (message.subtype === "message_deleted") {
+				const index = history.findIndex((m) => m.ts === message.deleted_ts);
+				if (index >= 0) history.splice(index, 1);
+			} else history.push(message);
 			const body = JSON.stringify({
 				type: "event_callback",
 				team_id: "TTEST",
 				event_id: `event-${ts}`,
-				event: {
-					type: "message",
-					channel: "CTEST",
-					user,
-					ts,
-					text: "gib email",
-					...extra,
-				},
+				event: message,
 			});
 			const timestamp = String(Math.floor(Date.now() / 1000));
 			const signature = `v0=${createHmac("sha256", "test-signing").update(`v0:${timestamp}:${body}`).digest("hex")}`;
@@ -860,6 +885,58 @@ test("mail service enforces consent, signed actors, revocation, and owner-only a
 		assert.ok(
 			!(await state()).mailboxes.some((b) => b.user_id === "UADMITTED"),
 			"Free-trial intent never issues an address",
+		);
+		// Slack Events may never arrive; polling must find requests on its own.
+		const now = Date.now() / 1000;
+		history.push(
+			{ type: "message", user: "UPOLLED", ts: `${now + 1}`, text: "gib email" },
+			{ type: "message", user: "UPOLLED", ts: `${now + 2}`, text: "hello" },
+			{
+				type: "message",
+				user: "UPOLLBOT",
+				bot_id: "BPOLL",
+				ts: `${now + 3}`,
+				text: "gib email",
+			},
+		);
+		const promptsBefore = sent.filter((m) =>
+			JSON.stringify(m).includes("accept_terms"),
+		).length;
+		await tick();
+		await tick();
+		assert.equal(
+			sent.filter((m) => JSON.stringify(m).includes("accept_terms")).length,
+			promptsBefore + 1,
+			"A polled request gets exactly one Terms prompt across repeated polls",
+		);
+		assert.ok(
+			(await state()).bans.some((b) => b.user_id === "UPOLLBOT"),
+			"Polled bot requests are still banned",
+		);
+		await consent("UPOLLED", `${now + 1}`);
+		const polled = (await state()).mailboxes.find(
+			(b) => b.user_id === "UPOLLED",
+		);
+		assert.ok(polled, "Consent on a polled request issues an address");
+		// Delete the request without a deletion event: delivery must stop anyway.
+		history.splice(
+			history.findIndex((m) => m.ts === `${now + 1}`),
+			1,
+		);
+		const deliveredBefore = sent.filter(
+			(m) => m.text === "Incoming email · Logged and audited",
+		).length;
+		await stub.receive("sender@example.org", polled.address, `${raw}\npolled`);
+		await tick();
+		assert.equal(
+			sent.filter((m) => m.text === "Incoming email · Logged and audited")
+				.length,
+			deliveredBefore,
+			"Mail is withheld once the request no longer exists in Slack",
+		);
+		assert.equal(
+			(await state()).mailboxes.find((b) => b.user_id === "UPOLLED")?.revoked,
+			1,
 		);
 		await admin("review", {});
 		await tick();
